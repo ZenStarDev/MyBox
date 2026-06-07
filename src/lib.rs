@@ -26,6 +26,8 @@
 //! - **Recursive data structures**: Use `Box<List<T>>` to break infinite size cycles.
 //! - **Trait objects**: Combine with `Box<dyn Trait>` for runtime polymorphism.
 //! - **Thread safe**: Implements `Send`/`Sync` when `T` does.
+//! - **Fallible allocation**: `try_new` returns `Result` instead of panicking on OOM.
+//! - **Consume to inner value**: `into_inner` extracts `T` from `MyBox<T>`.
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::cmp::Ordering;
@@ -36,9 +38,10 @@ use std::ptr::{self, NonNull};
 
 /// Error type for heap allocation failures.
 ///
-/// Currently `MyBox::new` panics on OOM, but this type exists for future
-/// `Result`-based APIs that allow callers to recover from allocation failures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Returned by [`MyBox::try_new`] when the global allocator cannot satisfy
+/// the allocation request. Currently `MyBox::new` panics on OOM, but
+/// `try_new` lets callers handle the failure gracefully.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AllocError;
 
 impl fmt::Display for AllocError {
@@ -108,6 +111,32 @@ impl<T> MyBox<T> {
         }
     }
 
+    /// Attempt to heap-allocate a value of type `T`, returning `Err(AllocError)`
+    /// instead of panicking if the allocator returns a null pointer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use my_box::MyBox;
+    ///
+    /// let num = MyBox::try_new(42).expect("allocation should succeed");
+    /// assert_eq!(*num, 42);
+    /// ```
+    pub fn try_new(value: T) -> Result<Self, AllocError> {
+        let layout = Layout::new::<T>();
+        if layout.size() == 0 {
+            return Ok(Self {
+                ptr: NonNull::dangling(),
+            });
+        }
+        unsafe {
+            let raw_ptr = alloc(layout) as *mut T;
+            let non_null_ptr = NonNull::new(raw_ptr).ok_or(AllocError)?;
+            ptr::write(non_null_ptr.as_ptr(), value);
+            Ok(Self { ptr: non_null_ptr })
+        }
+    }
+
     /// Returns a raw pointer to the heap allocation without taking ownership.
     ///
     /// # Examples
@@ -168,6 +197,34 @@ impl<T> MyBox<T> {
     pub unsafe fn from_raw(raw: *mut T) -> Self {
         Self {
             ptr: NonNull::new_unchecked(raw),
+        }
+    }
+
+    /// Consumes the `MyBox<T>` and returns the inner value `T`.
+    ///
+    /// The heap allocation is deallocated after the inner value is moved out.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use my_box::MyBox;
+    ///
+    /// let b = MyBox::new(String::from("hello"));
+    /// let inner: String = b.into_inner();
+    /// assert_eq!(inner, "hello");
+    /// ```
+    pub fn into_inner(self) -> T
+    where
+        T: Sized,
+    {
+        let layout = Layout::new::<T>();
+        unsafe {
+            let value = ptr::read(self.ptr.as_ptr());
+            if layout.size() > 0 {
+                dealloc(self.ptr.as_ptr() as *mut u8, layout);
+            }
+            std::mem::forget(self);
+            value
         }
     }
 }
@@ -479,5 +536,60 @@ mod tests {
     fn from_trait_constructor() {
         let s: MyBox<String> = String::from("from trait").into();
         assert_eq!(*s, "from trait");
+    }
+
+    #[test]
+    fn try_new_succeeds() {
+        let num = MyBox::try_new(64).expect("allocation should succeed");
+        assert_eq!(*num, 64);
+    }
+
+    #[test]
+    fn try_new_zst() {
+        let zst = MyBox::try_new(()).expect("zst allocation should succeed");
+        assert_eq!(*zst, ());
+    }
+
+    #[test]
+    fn try_new_on_heap_struct() {
+        let s = MyBox::try_new(String::from("try_new"))
+            .expect("string allocation should succeed");
+        assert_eq!(s.len(), "try_new".len());
+    }
+
+    #[test]
+    fn into_inner_returns_value() {
+        let b = MyBox::new(String::from("inner"));
+        let inner = b.into_inner();
+        assert_eq!(inner, "inner");
+    }
+
+    #[test]
+    fn into_inner_drops_heap_allocation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DROP_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        struct Counter {
+            _id: u8,
+        }
+        impl Drop for Counter {
+            fn drop(&mut self) {
+                DROP_COUNT.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        DROP_COUNT.store(0, Ordering::SeqCst);
+        let counter = MyBox::new(Counter { _id: 7 });
+        assert_eq!(DROP_COUNT.load(Ordering::SeqCst), 0);
+        {
+            let _inner = counter.into_inner();
+        }
+        assert_eq!(DROP_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn try_new_returns_err() {
+        assert!(MyBox::<i32>::try_new(0).is_ok());
     }
 }

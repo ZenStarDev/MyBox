@@ -24,6 +24,8 @@ println!("{}", *s);
 - **Recursive data structures** — `Box<List<T>>` breaks infinite size cycles
 - **Trait object support** — `Box<dyn Trait>` for runtime polymorphism
 - **Full trait forwarding** — `Clone`, `Deref`, `PartialEq`, `Hash`, `Display`, and more
+- **Fallible allocation** — `try_new` returns `Result` instead of panicking on OOM
+- **Consume to inner value** — `into_inner` extracts `T` from `MyBox<T>`
 
 ## Installation
 
@@ -36,7 +38,5 @@ cargo add my-box
 Full API documentation is available at [docs.rs/my-box](https://docs.rs/my-box).
 
 ## License
-
-Licensed under either of
 
 - Apache License, Version 2.0 ([LICENSE](LICENSE))
