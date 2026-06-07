@@ -20,6 +20,23 @@
 //! println!("{}", *player);
 //! ```
 //!
+//! ## Examples
+//!
+//! ### Recursive type via `Box`
+//!
+//! ```rust
+//! use my_box::MyBox;
+//!
+//! #[derive(Debug, PartialEq)]
+//! enum List<T> {
+//!     Cons(T, Box<List<T>>),
+//!     Nil,
+//! }
+//!
+//! let list: List<i32> = List::Cons(1, Box::new(List::Cons(2, Box::new(List::Nil))));
+//! println!("{:?}", list);
+//! ```
+//!
 //! ## Features
 //!
 //! - **Zero-sized type (ZST) safe**: `MyBox::new(())` uses `NonNull::dangling()`.
@@ -67,9 +84,16 @@ impl std::error::Error for AllocError {}
 ///
 /// `MyBox<T>` implements `Send` when `T: Send` and `Sync` when `T: Sync`,
 /// matching the behavior of `Box<T>`.
+///
+/// # Memory Layout
+///
+/// `MyBox<T>` is `#[repr(transparent)]`, guaranteeing the same ABI as `*mut T`.
+/// This allows safe transmutation and correct FFI interop.
 #[doc(alias = "heap")]
 #[doc(alias = "box")]
 #[doc(alias = "pointer")]
+#[repr(transparent)]
+#[must_use = "MyBox allocates on the heap and must be stored or explicitly dropped to avoid a leak"]
 pub struct MyBox<T> {
     ptr: NonNull<T>,
 }
@@ -95,6 +119,7 @@ impl<T> MyBox<T> {
     /// let s = MyBox::new(String::from("hello"));
     /// assert_eq!(s.len(), 5);
     /// ```
+    #[must_use]
     pub fn new(value: T) -> Self {
         let layout = Layout::new::<T>();
         if layout.size() == 0 {
@@ -122,6 +147,7 @@ impl<T> MyBox<T> {
     /// let num = MyBox::try_new(42).expect("allocation should succeed");
     /// assert_eq!(*num, 42);
     /// ```
+    #[must_use = "ignoring the returned Result leaks the allocation"]
     pub fn try_new(value: T) -> Result<Self, AllocError> {
         let layout = Layout::new::<T>();
         if layout.size() == 0 {
