@@ -1,16 +1,13 @@
 //! # MyBox
 //!
-//! A zero-dependency, educational Rust library that reimplements `Box<T>` from
-//! first principles.
+//! A small, practical reimplementation of `Box<T>` in safe-Rust style.
 //!
-//! `MyBox<T>` is a heap-allocated smart pointer with single ownership. It
-//! provides automatic deallocation via `Drop`, transparent access via `Deref`,
-//! deep cloning via `Clone`, and full forwarding of comparison, ordering,
-//! hashing, and formatting to `T`.
+//! This crate does one thing: it moves a value onto the heap, hands you a
+//! pointer-sized handle, and cleans up when you're done. Nothing fancy — just
+//! enough to be useful in real code and to show how the standard `Box<T>`
+//! works under the hood.
 //!
-//! ## Quick Start
-//!
-//! ```
+//! ```rust
 //! use my_box::MyBox;
 //!
 //! let num = MyBox::new(42);
@@ -19,6 +16,17 @@
 //! let player = MyBox::new(String::from("Ryu"));
 //! println!("{}", *player);
 //! ```
+//!
+//! ## Why does this exist?
+//!
+//! Most Rust code never needs this — `std::boxed::Box` already does all of this
+//! and more, with optimizations the compiler can reason about. This crate is
+//! here because sometimes you want to see the full picture: `alloc`, `write`,
+//! `drop_in_place`, `dealloc`, and the trait glue that makes the `*` operator
+//! work the way you expect.
+//!
+//! If you're writing production code, use `Box<T>`. If you're learning, or
+//! you need a `try_new` that doesn't panic on OOM, this might be useful.
 //!
 //! ## Examples
 //!
@@ -37,14 +45,16 @@
 //! println!("{:?}", list);
 //! ```
 //!
-//! ## Features
+//! ## What's included
 //!
-//! - **Zero-sized type (ZST) safe**: `MyBox::new(())` uses `NonNull::dangling()`.
-//! - **Recursive data structures**: Use `Box<List<T>>` to break infinite size cycles.
-//! - **Trait objects**: Combine with `Box<dyn Trait>` for runtime polymorphism.
-//! - **Thread safe**: Implements `Send`/`Sync` when `T` does.
-//! - **Fallible allocation**: `try_new` returns `Result` instead of panicking on OOM.
-//! - **Consume to inner value**: `into_inner` extracts `T` from `MyBox<T>`.
+//! - **Normal heap allocation** — `MyBox::new` and `MyBox::try_new`
+//! - **ZST support** — won't crash on `()` or `PhantomData`
+//! - **Recursive types** — `Box<List<T>>` works because the indirection is a known size
+//! - **Trait objects** — `Box<dyn Trait>` is just a fat pointer, works fine
+//! - **Thread safety** — `Send`/`Sync` forwarded to `T`
+//! - **Full access** — `Deref`, `DerefMut`, `AsRef`, `AsMut`, `Borrow`, `BorrowMut`
+//! - **Standard traits** — `Clone`, `PartialEq`, `PartialOrd`, `Ord`, `Hash`, `Debug`, `Display`, `Default`, `From`
+//! - **Raw pointer interop** — `into_raw` / `from_raw` for when you need to cross an unsafe boundary
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::cmp::Ordering;
@@ -53,11 +63,6 @@ use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 
-/// Error type for heap allocation failures.
-///
-/// Returned by [`MyBox::try_new`] when the global allocator cannot satisfy
-/// the allocation request. Currently `MyBox::new` panics on OOM, but
-/// `try_new` lets callers handle the failure gracefully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AllocError;
 
@@ -69,26 +74,6 @@ impl fmt::Display for AllocError {
 
 impl std::error::Error for AllocError {}
 
-/// A heap-allocated smart pointer with single ownership.
-///
-/// `MyBox<T>` is the educational equivalent of `Box<T>` from the standard
-/// library. It owns its heap allocation exclusively and frees it automatically
-/// when dropped.
-///
-/// # Zero-Sized Types (ZSTs)
-///
-/// `MyBox::new(())` is handled safely by storing a `NonNull::dangling()` pointer,
-/// which is valid because ZSTs have no data to read or write.
-///
-/// # Thread Safety
-///
-/// `MyBox<T>` implements `Send` when `T: Send` and `Sync` when `T: Sync`,
-/// matching the behavior of `Box<T>`.
-///
-/// # Memory Layout
-///
-/// `MyBox<T>` is `#[repr(transparent)]`, guaranteeing the same ABI as `*mut T`.
-/// This allows safe transmutation and correct FFI interop.
 #[doc(alias = "heap")]
 #[doc(alias = "box")]
 #[doc(alias = "pointer")]
@@ -102,23 +87,6 @@ unsafe impl<T: Send> Send for MyBox<T> {}
 unsafe impl<T: Sync> Sync for MyBox<T> {}
 
 impl<T> MyBox<T> {
-    /// Heap-allocate a value of type `T` and return an owning smart pointer.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the global allocator returns a null pointer (out-of-memory).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use my_box::MyBox;
-    ///
-    /// let num = MyBox::new(42);
-    /// assert_eq!(*num, 42);
-    ///
-    /// let s = MyBox::new(String::from("hello"));
-    /// assert_eq!(s.len(), 5);
-    /// ```
     #[must_use]
     pub fn new(value: T) -> Self {
         let layout = Layout::new::<T>();
@@ -130,24 +98,13 @@ impl<T> MyBox<T> {
         unsafe {
             let raw_ptr = alloc(layout) as *mut T;
             let non_null_ptr = NonNull::new(raw_ptr)
-                .expect("Fatal: out of memory on the heap");
+                .expect("allocation failed: out of memory");
             ptr::write(non_null_ptr.as_ptr(), value);
             Self { ptr: non_null_ptr }
         }
     }
 
-    /// Attempt to heap-allocate a value of type `T`, returning `Err(AllocError)`
-    /// instead of panicking if the allocator returns a null pointer.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use my_box::MyBox;
-    ///
-    /// let num = MyBox::try_new(42).expect("allocation should succeed");
-    /// assert_eq!(*num, 42);
-    /// ```
-    #[must_use = "ignoring the returned Result leaks the allocation"]
+    #[must_use = "ignoring the Result leaks the allocation"]
     pub fn try_new(value: T) -> Result<Self, AllocError> {
         let layout = Layout::new::<T>();
         if layout.size() == 0 {
@@ -163,89 +120,26 @@ impl<T> MyBox<T> {
         }
     }
 
-    /// Returns a raw pointer to the heap allocation without taking ownership.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use my_box::MyBox;
-    ///
-    /// let b = MyBox::new(10);
-    /// let ptr = b.as_ptr();
-    /// assert_eq!(unsafe { *ptr }, 10);
-    /// ```
     pub fn as_ptr(&self) -> *mut T {
         self.ptr.as_ptr()
     }
 
-    /// Consumes the `MyBox<T>` and returns a raw pointer to the heap allocation.
-    ///
-    /// After calling this function, the caller is responsible for the memory
-    /// previously managed by the `MyBox<T>`. The only way to restore the
-    /// `MyBox<T>` is via [`MyBox::from_raw`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use my_box::MyBox;
-    ///
-    /// let b = MyBox::new(42);
-    /// let ptr = b.into_raw();
-    /// let recovered = unsafe { MyBox::from_raw(ptr) };
-    /// assert_eq!(*recovered, 42);
-    /// ```
     pub fn into_raw(self) -> *mut T {
         let raw = self.ptr.as_ptr();
         std::mem::forget(self);
         raw
     }
 
-    /// Reconstructs a `MyBox<T>` from a raw pointer previously returned by
-    /// [`MyBox::into_raw`].
-    ///
-    /// # Safety
-    ///
-    /// - `raw` must be non-null and correctly aligned for `T`.
-    /// - `raw` must have been allocated by `MyBox::into_raw` (or equivalent).
-    /// - [`MyBox::from_raw`] must be called exactly once per raw pointer.
-    ///   Failing to uphold these invariants will cause undefined behavior.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use my_box::MyBox;
-    ///
-    /// let b = MyBox::new(42);
-    /// let ptr = b.into_raw();
-    /// let recovered = unsafe { MyBox::from_raw(ptr) };
-    /// assert_eq!(*recovered, 42);
-    /// ```
     pub unsafe fn from_raw(raw: *mut T) -> Self {
         Self {
             ptr: NonNull::new_unchecked(raw),
         }
     }
 
-    /// Consumes the `MyBox<T>` and returns the inner value `T`.
-    ///
-    /// The heap allocation is deallocated after the inner value is moved out.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use my_box::MyBox;
-    ///
-    /// let b = MyBox::new(String::from("hello"));
-    /// let inner: String = b.into_inner();
-    /// assert_eq!(inner, "hello");
-    /// ```
-    pub fn into_inner(self) -> T
-    where
-        T: Sized,
-    {
-        let layout = Layout::new::<T>();
+    pub fn into_inner(self) -> T {
         unsafe {
             let value = ptr::read(self.ptr.as_ptr());
+            let layout = Layout::new::<T>();
             if layout.size() > 0 {
                 dealloc(self.ptr.as_ptr() as *mut u8, layout);
             }
@@ -291,7 +185,7 @@ impl<T: Clone> Clone for MyBox<T> {
         unsafe {
             let new_raw = alloc(layout) as *mut u8;
             let new_non_null = NonNull::new(new_raw)
-                .expect("Fatal: out of memory on the heap (clone)");
+                .expect("allocation failed: out of memory (clone)");
             let dest = new_non_null.as_ptr() as *mut T;
             ptr::write(dest, (**self).clone());
             Self { ptr: NonNull::new_unchecked(dest) }
